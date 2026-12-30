@@ -11,6 +11,7 @@ from trading_swarm.config.settings import get_settings
 from trading_swarm.domain.models import TeamConfig, TeamStatus
 from trading_swarm.llm_gateway.openrouter import (
     GroqHTTPBackend,
+    LLMBackendError,
     OpenRouterGateway,
     OpenRouterHTTPBackend,
 )
@@ -231,7 +232,17 @@ async def run_rounds(tournament_id: str, req: RunRoundsRequest) -> dict[str, Any
     for _ in range(req.rounds):
         if orch.status.value != "RUNNING":
             break
-        report = await orch.run_round()
+        try:
+            report = await orch.run_round()
+        except LLMBackendError as exc:
+            detail = str(exc)
+            if "OPENROUTER_API_KEY is not configured" in detail:
+                detail = (
+                    "OPENROUTER_API_KEY is not configured. Add OPENROUTER_API_KEY "
+                    "(and optionally GROQ_API_KEY) in Vercel Project Settings -> "
+                    "Environment Variables, then redeploy."
+                )
+            raise HTTPException(status_code=503, detail=detail) from exc
         executed += 1
         metrics.inc("rounds_completed")
         filled = sum(1 for o in report.orders if o.status.value == "FILLED")

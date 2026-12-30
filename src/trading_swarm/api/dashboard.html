@@ -191,6 +191,11 @@
         body: JSON.stringify({ rounds: 1 }),
       });
       const data = await res.json();
+      if (!res.ok) {
+        appendEvent({ tick_id: "-", event: "ERROR", reason: data.detail || `HTTP ${res.status}` });
+        document.getElementById("inspector").textContent = data.detail || JSON.stringify(data, null, 2);
+        return;
+      }
       renderLeaderboard(data.leaderboard, data.status, data.current_tick_id);
     }
 
