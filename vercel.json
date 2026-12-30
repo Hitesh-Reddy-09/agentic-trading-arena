@@ -1,0 +1,21 @@
+{
+  "version": 2,
+  "builds": [
+    {
+      "src": "api/index.py",
+      "use": "@vercel/python"
+    }
+  ],
+  "routes": [
+    {
+      "src": "/(.*)",
+      "dest": "api/index.py"
+    }
+  ],
+  "env": {
+    "MARKET_DATA_MODE": "synthetic",
+    "FEE_MODEL": "REALISTIC_NSE",
+    "SANDBOX_MODE": "restricted_local",
+    "GROQ_FALLBACK_ENABLED": "true"
+  }
+}
