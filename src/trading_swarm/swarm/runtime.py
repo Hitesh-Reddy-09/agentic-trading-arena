@@ -110,7 +110,7 @@ class DynamicTeamLeadRunner:
             result.timed_out = True
             result.error = f"Round exceeded deadline of {deadline}s; sub-agents cancelled"
             return result
-        except LLMBudgetExceededError as exc:
+        except (LLMBudgetExceededError, ValueError) as exc:
             result.error = str(exc)
             return result
 
@@ -143,7 +143,8 @@ class DynamicTeamLeadRunner:
             "or finish the round with `finalize_tick(orders, thesis_note)`. "
             f"Limits: max_active_subagents={swarm_pol.max_active_subagents}, "
             f"max_spawns_per_tick={swarm_pol.max_spawns_per_tick}, max_spawn_depth={swarm_pol.max_spawn_depth}. "
-            "Reply with strict JSON matching LeadAction schema."
+            'Reply with ONLY a valid JSON object matching LeadAction, e.g. '
+            '{"action":"finalize_tick","reasoning":"...","orders":[{"symbol":"RELIANCE","side":"BUY","order_type":"MARKET","product":"CNC","quantity":1}],"thesis_note":"..."}'
         )
 
         for step in range(self.max_lead_steps):
@@ -163,6 +164,7 @@ class DynamicTeamLeadRunner:
                     tick_id=snapshot.tick_id,
                     agent_role="team_lead",
                     model=llm_pol.lead_model,
+                    max_tokens=2048,
                     messages=[
                         {"role": "system", "content": system_prompt},
                         {"role": "user", "content": user_prompt},

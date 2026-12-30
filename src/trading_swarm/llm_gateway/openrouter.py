@@ -118,18 +118,59 @@ class OpenRouterHTTPBackend:
                 status_code=resp.status_code,
             )
 
-        data = resp.json()
-        usage = data.get("usage") or {}
-        content = data["choices"][0]["message"]["content"]
-        return LLMResponse(
-            content=content,
-            model=data.get("model", request.model),
-            prompt_tokens=int(usage.get("prompt_tokens", 0)),
-            completion_tokens=int(usage.get("completion_tokens", 0)),
-            cost_usd=float(usage.get("cost", 0.0) or 0.0),
-            latency_ms=latency_ms,
-            provider="openrouter",
+        return _build_openrouter_response(resp.json(), request.model, latency_ms)
+
+
+def _extract_message_content(data: dict[str, Any], provider: str) -> str:
+    choices = data.get("choices") or []
+    if not choices:
+        raise LLMBackendError(f"{provider} returned no choices", status_code=502)
+    message = choices[0].get("message") or {}
+    content = message.get("content")
+    if isinstance(content, list):
+        parts = [
+            str(part.get("text", ""))
+            for part in content
+            if isinstance(part, dict) and part.get("text")
+        ]
+        content = "\n".join(parts)
+    if not isinstance(content, str) or not content.strip():
+        finish = choices[0].get("finish_reason")
+        raise LLMBackendError(
+            f"{provider} returned empty content (finish_reason={finish})",
+            status_code=502,
         )
+    return content
+
+
+def _extract_json_text(raw: str) -> str:
+    text = raw.strip()
+    if text.startswith("```"):
+        lines = text.splitlines()
+        if lines and lines[0].startswith("```"):
+            lines = lines[1:]
+        if lines and lines[-1].strip().startswith("```"):
+            lines = lines[:-1]
+        text = "\n".join(lines).strip()
+    start = text.find("{")
+    end = text.rfind("}")
+    if start != -1 and end != -1 and end > start:
+        return text[start : end + 1]
+    return text
+
+
+def _build_openrouter_response(data: dict[str, Any], request_model: str, latency_ms: int) -> LLMResponse:
+    usage = data.get("usage") or {}
+    content = _extract_message_content(data, "OpenRouter")
+    return LLMResponse(
+        content=content,
+        model=data.get("model", request_model),
+        prompt_tokens=int(usage.get("prompt_tokens", 0)),
+        completion_tokens=int(usage.get("completion_tokens", 0)),
+        cost_usd=float(usage.get("cost", 0.0) or 0.0),
+        latency_ms=latency_ms,
+        provider="openrouter",
+    )
 
 
 class GroqHTTPBackend:
@@ -181,7 +222,7 @@ class GroqHTTPBackend:
 
         data = resp.json()
         usage = data.get("usage") or {}
-        content = data["choices"][0]["message"]["content"]
+        content = _extract_message_content(data, "Groq")
         return LLMResponse(
             content=content,
             model=data.get("model", request.model),
@@ -337,11 +378,22 @@ class OpenRouterGateway:
                     response_format={"type": "json_object"},
                 )
             )
+            raw_content = resp.content if isinstance(resp.content, str) else ""
+            if not raw_content.strip():
+                last_err = ValueError("Model returned empty content")
+                messages.append(
+                    {
+                        "role": "user",
+                        "content": "Your previous reply was empty. Reply with a valid JSON object only.",
+                    }
+                )
+                continue
             try:
-                return schema.model_validate_json(resp.content)
+                cleaned = _extract_json_text(raw_content)
+                return schema.model_validate_json(cleaned)
             except Exception as exc:
                 last_err = exc
-                messages.append({"role": "assistant", "content": resp.content})
+                messages.append({"role": "assistant", "content": raw_content})
                 messages.append(
                     {
                         "role": "user",
