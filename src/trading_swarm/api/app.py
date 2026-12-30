@@ -1,27 +1,34 @@
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Any
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
+from fastapi.responses import HTMLResponse, PlainTextResponse
 from pydantic import BaseModel
 
 from trading_swarm.config.settings import get_settings
-from trading_swarm.domain.models import TeamConfig
+from trading_swarm.domain.models import TeamConfig, TeamStatus
 from trading_swarm.llm_gateway.openrouter import (
     GroqHTTPBackend,
     OpenRouterGateway,
     OpenRouterHTTPBackend,
 )
 from trading_swarm.mcp_hub.hub import MarketDataHub, NseMcpLiveProvider, SyntheticMockProvider
+from trading_swarm.observability.metrics import EventBroadcaster, MetricsRegistry
 from trading_swarm.orchestrator.tournament import TournamentOrchestrator
 from trading_swarm.sandbox.python_runner import PythonAnalysisSandbox
 from trading_swarm.scoring.leaderboard import compute_leaderboard
 from trading_swarm.swarm.runtime import DynamicTeamLeadRunner
 
-app = FastAPI(title="Agentic Trading Swarm Arena", version="0.1.0")
+app = FastAPI(title="Agentic Trading Swarm Arena", version="0.2.0")
 
-# In-memory tournament registry for MVP/local control plane (swap for Postgres in prod)
+# Runtime registries
 _tournaments: dict[str, TournamentOrchestrator] = {}
+metrics = MetricsRegistry()
+broadcaster = EventBroadcaster()
+
+_DASHBOARD_PATH = Path(__file__).with_name("dashboard.html")
 
 
 class CreateTournamentRequest(BaseModel):
@@ -33,6 +40,10 @@ class CreateTournamentRequest(BaseModel):
 
 class RunRoundsRequest(BaseModel):
     rounds: int = 1
+
+
+class KillTeamRequest(BaseModel):
+    status: TeamStatus = TeamStatus.HOLD_ONLY
 
 
 def _build_default_orchestrator(req: CreateTournamentRequest) -> TournamentOrchestrator:
@@ -93,28 +104,71 @@ def _build_default_orchestrator(req: CreateTournamentRequest) -> TournamentOrche
     return orch
 
 
+def _get_orch(tournament_id: str) -> TournamentOrchestrator:
+    orch = _tournaments.get(tournament_id)
+    if orch is None:
+        raise HTTPException(status_code=404, detail="Tournament not found")
+    return orch
+
+
+def _publish_state(orch: TournamentOrchestrator, event: str, **extra: Any) -> None:
+    payload = {
+        "event": event,
+        "tournament_id": orch.tournament_id,
+        "status": orch.status.value,
+        "current_tick_id": orch.current_tick_id,
+        "leaderboard": [r.model_dump() for r in compute_leaderboard(orch.exchange)],
+        **extra,
+    }
+    broadcaster.publish(orch.tournament_id, payload)
+
+
+@app.get("/", response_class=HTMLResponse)
+async def dashboard() -> HTMLResponse:
+    return HTMLResponse(_DASHBOARD_PATH.read_text(encoding="utf-8"))
+
+
 @app.get("/health")
 async def health() -> dict[str, Any]:
-    return {"status": "ok", "tournaments": len(_tournaments)}
+    return {"status": "ok", "version": "0.2.0", "tournaments": len(_tournaments)}
+
+
+@app.get("/metrics", response_class=PlainTextResponse)
+async def prometheus_metrics() -> PlainTextResponse:
+    metrics.set_gauge("active_tournaments", float(len(_tournaments)))
+    return PlainTextResponse(
+        metrics.render_prometheus(),
+        media_type="text/plain; version=0.0.4",
+    )
+
+
+@app.get("/tournaments")
+async def list_tournaments() -> dict[str, Any]:
+    return {
+        "tournaments": [
+            {
+                "tournament_id": orch.tournament_id,
+                "name": orch.name,
+                "status": orch.status.value,
+                "current_tick_id": orch.current_tick_id,
+                "team_count": len(orch.exchange.teams),
+            }
+            for orch in _tournaments.values()
+        ]
+    }
 
 
 @app.post("/tournaments")
 async def create_tournament(req: CreateTournamentRequest) -> dict[str, Any]:
     orch = _build_default_orchestrator(req)
     _tournaments[orch.tournament_id] = orch
+    metrics.inc("tournaments_created")
     return {
         "tournament_id": orch.tournament_id,
         "name": orch.name,
         "status": orch.status.value,
         "teams": list(orch.exchange.teams.keys()),
     }
-
-
-def _get_orch(tournament_id: str) -> TournamentOrchestrator:
-    orch = _tournaments.get(tournament_id)
-    if orch is None:
-        raise HTTPException(status_code=404, detail="Tournament not found")
-    return orch
 
 
 @app.post("/tournaments/{tournament_id}/teams")
@@ -127,6 +181,47 @@ async def add_team(tournament_id: str, config: TeamConfig) -> dict[str, Any]:
     return {"team_id": config.team_id, "status": "REGISTERED"}
 
 
+@app.get("/tournaments/{tournament_id}/teams/{team_id}")
+async def get_team_detail(tournament_id: str, team_id: str) -> dict[str, Any]:
+    orch = _get_orch(tournament_id)
+    team = orch.exchange.teams.get(team_id)
+    if team is None:
+        raise HTTPException(status_code=404, detail="Team not found")
+    recent_orders = [
+        o.model_dump(mode="json")
+        for o in orch.exchange.orders.values()
+        if o.team_id == team_id
+    ][-20:]
+    eq = orch.exchange.compute_equity(team_id)
+    return {
+        "team_id": team_id,
+        "name": team.config.name,
+        "status": team.status.value,
+        "cash_available_paise": team.cash_available_paise,
+        "cash_reserved_paise": team.cash_reserved_paise,
+        "equity": eq.model_dump(mode="json"),
+        "positions": [p.model_dump(mode="json") for p in team.positions.values() if p.quantity != 0],
+        "recent_orders": recent_orders,
+        "private_memory": team.memory_notes[-10:],
+        "llm_spend_usd": team.llm_spend_usd,
+        "llm_tokens_used": team.llm_tokens_used,
+        "used_fallback_count": team.used_fallback_count,
+        "timeout_count": team.timeout_count,
+    }
+
+
+@app.post("/tournaments/{tournament_id}/teams/{team_id}/kill")
+async def kill_team(tournament_id: str, team_id: str, req: KillTeamRequest) -> dict[str, Any]:
+    orch = _get_orch(tournament_id)
+    team = orch.exchange.teams.get(team_id)
+    if team is None:
+        raise HTTPException(status_code=404, detail="Team not found")
+    team.status = req.status
+    metrics.inc("team_kill_switches")
+    _publish_state(orch, "TEAM_STATUS_CHANGED", team_id=team_id, reason=req.status.value)
+    return {"team_id": team_id, "status": team.status.value}
+
+
 @app.post("/tournaments/{tournament_id}/run")
 async def run_rounds(tournament_id: str, req: RunRoundsRequest) -> dict[str, Any]:
     orch = _get_orch(tournament_id)
@@ -136,8 +231,18 @@ async def run_rounds(tournament_id: str, req: RunRoundsRequest) -> dict[str, Any
     for _ in range(req.rounds):
         if orch.status.value != "RUNNING":
             break
-        await orch.run_round()
+        report = await orch.run_round()
         executed += 1
+        metrics.inc("rounds_completed")
+        filled = sum(1 for o in report.orders if o.status.value == "FILLED")
+        rejected = sum(1 for o in report.orders if o.status.value == "REJECTED")
+        metrics.inc("orders_filled", filled)
+        metrics.inc("orders_rejected", rejected)
+        _publish_state(
+            orch,
+            "ROUND_COMPLETED",
+            leader=report.leaderboard[0].team_id if report.leaderboard else None,
+        )
     return {
         "tournament_id": tournament_id,
         "status": orch.status.value,
@@ -151,6 +256,7 @@ async def run_rounds(tournament_id: str, req: RunRoundsRequest) -> dict[str, Any
 async def pause_tournament(tournament_id: str) -> dict[str, Any]:
     orch = _get_orch(tournament_id)
     orch.pause("ADMIN_API")
+    _publish_state(orch, "TOURNAMENT_PAUSED", reason="ADMIN_API")
     return {"status": orch.status.value}
 
 
@@ -158,6 +264,7 @@ async def pause_tournament(tournament_id: str) -> dict[str, Any]:
 async def resume_tournament(tournament_id: str) -> dict[str, Any]:
     orch = _get_orch(tournament_id)
     orch.resume()
+    _publish_state(orch, "TOURNAMENT_RESUMED")
     return {"status": orch.status.value}
 
 
@@ -165,6 +272,7 @@ async def resume_tournament(tournament_id: str) -> dict[str, Any]:
 async def settle_tournament(tournament_id: str) -> dict[str, Any]:
     orch = _get_orch(tournament_id)
     lb = orch.settle()
+    _publish_state(orch, "TOURNAMENT_COMPLETED", leader=lb[0].team_id if lb else None)
     return {
         "status": orch.status.value,
         "leaderboard": [r.model_dump() for r in lb],
@@ -186,3 +294,47 @@ async def get_leaderboard(tournament_id: str) -> dict[str, Any]:
 async def get_events(tournament_id: str) -> dict[str, Any]:
     orch = _get_orch(tournament_id)
     return {"tournament_id": tournament_id, "events": orch.events}
+
+
+@app.get("/tournaments/{tournament_id}/audit")
+async def get_audit_trail(tournament_id: str) -> dict[str, Any]:
+    orch = _get_orch(tournament_id)
+    gateway = orch.swarm_runner.gateway
+    return {
+        "tournament_id": tournament_id,
+        "ledger_entries": [e.model_dump(mode="json") for e in orch.exchange.ledger],
+        "llm_calls": [
+            {
+                "id": rec.id,
+                "team_id": rec.team_id,
+                "tick_id": rec.tick_id,
+                "agent_role": rec.agent_role,
+                "provider": rec.provider,
+                "requested_model": rec.requested_model,
+                "actual_model": rec.actual_model,
+                "used_fallback": rec.used_fallback,
+                "prompt_tokens": rec.prompt_tokens,
+                "completion_tokens": rec.completion_tokens,
+                "cost_usd": rec.cost_usd,
+                "status": rec.status,
+            }
+            for rec in gateway.audit_log
+        ],
+    }
+
+
+@app.websocket("/ws/tournaments/{tournament_id}")
+async def ws_tournament(websocket: WebSocket, tournament_id: str) -> None:
+    if tournament_id not in _tournaments:
+        await websocket.close(code=4404)
+        return
+    await websocket.accept()
+    queue = broadcaster.subscribe(tournament_id)
+    try:
+        while True:
+            event = await queue.get()
+            await websocket.send_json(event)
+    except WebSocketDisconnect:
+        pass
+    finally:
+        broadcaster.unsubscribe(tournament_id, queue)

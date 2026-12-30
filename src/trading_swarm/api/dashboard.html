@@ -1,0 +1,218 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Agentic Trading Swarm Arena</title>
+  <style>
+    :root {
+      color-scheme: dark light;
+      --bg: #0b0f17;
+      --card: #131a26;
+      --border: #243044;
+      --text: #e6edf7;
+      --muted: #8b9bb4;
+      --accent: #4f8cff;
+      --green: #22c55e;
+      --red: #ef4444;
+      --amber: #f59e0b;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0; font-family: ui-sans-serif, system-ui, -apple-system, sans-serif;
+      background: var(--bg); color: var(--text); padding: 16px;
+    }
+    .wrap { max-width: 1180px; margin: 0 auto; display: flex; flex-direction: column; gap: 16px; }
+    header {
+      display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 12px;
+      border-bottom: 1px solid var(--border); padding-bottom: 12px;
+    }
+    h1 { margin: 0; font-size: 1.25rem; }
+    .sub { color: var(--muted); font-size: 0.82rem; margin-top: 2px; }
+    .controls { display: flex; flex-wrap: wrap; gap: 8px; }
+    button {
+      background: var(--card); color: var(--text); border: 1px solid var(--border);
+      padding: 7px 12px; border-radius: 7px; font-size: 0.8rem; cursor: pointer; font-weight: 500;
+    }
+    button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+    button.danger { border-color: var(--red); color: var(--red); }
+    button:disabled { opacity: 0.45; cursor: not-allowed; }
+    .grid { display: grid; grid-template-columns: 1fr; gap: 16px; }
+    @media (min-width: 900px) { .grid-2 { grid-template-columns: 1.5fr 1fr; } }
+    .card {
+      background: var(--card); border: 1px solid var(--border); border-radius: 10px;
+      padding: 14px; overflow-x: auto;
+    }
+    .card h2 { margin: 0 0 10px; font-size: 0.92rem; color: var(--muted); text-transform: uppercase; letter-spacing: 0.04em; }
+    table { width: 100%; border-collapse: collapse; font-size: 0.84rem; min-width: 680px; }
+    th, td { padding: 8px 10px; border-bottom: 1px solid var(--border); text-align: right; white-space: nowrap; }
+    th:first-child, td:first-child, th:nth-child(2), td:nth-child(2) { text-align: left; }
+    th { color: var(--muted); font-weight: 600; font-size: 0.75rem; }
+    tr.team-row { cursor: pointer; }
+    tr.team-row:hover { background: rgba(79,140,255,0.08); }
+    .pos { color: var(--green); }
+    .neg { color: var(--red); }
+    .badge {
+      display: inline-block; padding: 2px 7px; border-radius: 999px; font-size: 0.7rem;
+      border: 1px solid var(--border); background: rgba(255,255,255,0.04);
+    }
+    .feed { max-height: 240px; overflow-y: auto; font-family: ui-monospace, monospace; font-size: 0.75rem; display: flex; flex-direction: column; gap: 6px; }
+    .feed-item { padding: 6px 8px; border-radius: 6px; background: rgba(255,255,255,0.03); border: 1px solid var(--border); }
+    pre { margin: 0; white-space: pre-wrap; font-size: 0.76rem; color: var(--muted); }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <header>
+      <div>
+        <h1>Agentic Trading Swarm Arena</h1>
+        <div class="sub" id="status-line">No tournament selected · NSE Equity Cash (CNC/MIS) · OpenRouter + Groq Fallback</div>
+      </div>
+      <div class="controls">
+        <button class="primary" onclick="createDemo()">New 5-Team Arena</button>
+        <button id="btn-run" onclick="runRound()" disabled>Run Round</button>
+        <button id="btn-pause" onclick="togglePause()" disabled>Pause</button>
+        <button id="btn-settle" class="danger" onclick="settleArena()" disabled>Settle</button>
+      </div>
+    </header>
+
+    <div class="card">
+      <h2>Live Leaderboard</h2>
+      <table>
+        <thead>
+          <tr>
+            <th>#</th><th>Team</th><th>Equity (₹)</th><th>Net Profit (₹)</th>
+            <th>Return %</th><th>Max DD %</th><th>Sharpe</th><th>LLM Spend ($)</th>
+            <th>Fallbacks</th><th>Status</th>
+          </tr>
+        </thead>
+        <tbody id="lb-body">
+          <tr><td colspan="10" style="text-align:center;color:var(--muted);">Click "New 5-Team Arena" to initialize a tournament.</td></tr>
+        </tbody>
+      </table>
+    </div>
+
+    <div class="grid grid-2">
+      <div class="card">
+        <h2>Live Event Stream</h2>
+        <div class="feed" id="feed"></div>
+      </div>
+      <div class="card">
+        <h2>Team Inspector</h2>
+        <pre id="inspector">Click any team row in the leaderboard to inspect positions, orders, thesis memory, and LLM usage.</pre>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    let activeId = null;
+    let activeStatus = null;
+    let ws = null;
+
+    const inr = (paise) => "₹" + (paise / 100).toLocaleString("en-IN", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+
+    function appendEvent(ev) {
+      const el = document.getElementById("feed");
+      const div = document.createElement("div");
+      div.className = "feed-item";
+      div.textContent = `[tick ${ev.tick_id ?? "-"}] ${ev.event} ${ev.reason ? "· " + ev.reason : ""} ${ev.leader ? "· leader: " + ev.leader : ""}`;
+      el.prepend(div);
+    }
+
+    function connectWS(id) {
+      if (ws) ws.close();
+      const proto = location.protocol === "https:" ? "wss:" : "ws:";
+      ws = new WebSocket(`${proto}//${location.host}/ws/tournaments/${id}`);
+      ws.onmessage = (msg) => {
+        const data = JSON.parse(msg.data);
+        if (data.leaderboard) renderLeaderboard(data.leaderboard, data.status, data.current_tick_id);
+        if (data.event) appendEvent(data);
+      };
+    }
+
+    function renderLeaderboard(rows, status, tickId) {
+      activeStatus = status;
+      document.getElementById("status-line").textContent =
+        `Tournament ${activeId?.slice(0,8)} · Status: ${status} · Tick: ${tickId}`;
+      document.getElementById("btn-run").disabled = status === "COMPLETED" || status === "ABORTED";
+      document.getElementById("btn-pause").disabled = status !== "RUNNING" && status !== "PAUSED";
+      document.getElementById("btn-pause").textContent = status === "PAUSED" ? "Resume" : "Pause";
+      document.getElementById("btn-settle").disabled = status !== "RUNNING" && status !== "PAUSED";
+
+      const tbody = document.getElementById("lb-body");
+      tbody.innerHTML = "";
+      rows.forEach((r) => {
+        const tr = document.createElement("tr");
+        tr.className = "team-row";
+        tr.onclick = () => inspectTeam(r.team_id);
+        const cls = r.net_return_pct > 0 ? "pos" : r.net_return_pct < 0 ? "neg" : "";
+        tr.innerHTML = `
+          <td>${r.rank}</td>
+          <td><strong>${r.name}</strong> <span style="color:var(--muted);font-size:0.74rem">${r.team_id}</span></td>
+          <td>${inr(r.final_equity_paise)}</td>
+          <td class="${cls}">${inr(r.net_profit_paise)}</td>
+          <td class="${cls}">${r.net_return_pct.toFixed(3)}%</td>
+          <td>${r.max_drawdown_pct.toFixed(2)}%</td>
+          <td>${r.sharpe_ratio.toFixed(3)}</td>
+          <td>$${r.llm_spend_usd.toFixed(4)}</td>
+          <td>${r.used_fallback_count}</td>
+          <td><span class="badge">${r.status}</span></td>`;
+        tbody.appendChild(tr);
+      });
+    }
+
+    async function createDemo() {
+      const syms = ["RELIANCE", "TCS", "HDFCBANK", "INFY", "ICICIBANK"];
+      const teams = ["alpha", "beta", "gamma", "delta", "epsilon"].map((n) => ({
+        team_id: `team-${n}`,
+        name: `Team ${n.toUpperCase()}`,
+        starting_cash_paise: 100000000,
+        universe: { exchange: "NSE", symbols: syms, allowed_products: ["CNC", "MIS"], allow_short: false },
+      }));
+      const res = await fetch("/tournaments", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ name: "NSE Swarm Arena", fee_model: "REALISTIC_NSE", slippage_bps: 5, teams }),
+      });
+      const data = await res.json();
+      activeId = data.tournament_id;
+      document.getElementById("feed").innerHTML = "";
+      connectWS(activeId);
+      const lbRes = await fetch(`/tournaments/${activeId}/leaderboard`);
+      const lb = await lbRes.json();
+      renderLeaderboard(lb.leaderboard, lb.status, lb.current_tick_id);
+      appendEvent({ tick_id: 0, event: "TOURNAMENT_CREATED" });
+    }
+
+    async function runRound() {
+      const res = await fetch(`/tournaments/${activeId}/run`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ rounds: 1 }),
+      });
+      const data = await res.json();
+      renderLeaderboard(data.leaderboard, data.status, data.current_tick_id);
+    }
+
+    async function togglePause() {
+      const action = activeStatus === "PAUSED" ? "resume" : "pause";
+      await fetch(`/tournaments/${activeId}/${action}`, { method: "POST" });
+      const lbRes = await fetch(`/tournaments/${activeId}/leaderboard`);
+      const lb = await lbRes.json();
+      renderLeaderboard(lb.leaderboard, lb.status, lb.current_tick_id);
+    }
+
+    async function settleArena() {
+      const res = await fetch(`/tournaments/${activeId}/settle`, { method: "POST" });
+      const data = await res.json();
+      renderLeaderboard(data.leaderboard, data.status, 0);
+    }
+
+    async function inspectTeam(teamId) {
+      const res = await fetch(`/tournaments/${activeId}/teams/${teamId}`);
+      const data = await res.json();
+      document.getElementById("inspector").textContent = JSON.stringify(data, null, 2);
+    }
+  </script>
+</body>
+</html>
