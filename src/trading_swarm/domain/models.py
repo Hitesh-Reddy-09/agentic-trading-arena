@@ -102,17 +102,18 @@ class RiskLimits(BaseModel):
 
 
 class LLMPolicy(BaseModel):
-    lead_model: str = "anthropic/claude-sonnet-4"
-    default_subagent_model: str = "google/gemini-2.5-flash"
+    lead_model: str = "openrouter/free"
+    default_subagent_model: str = "openrouter/free"
     allowed_subagent_models: list[str] = Field(
         default_factory=lambda: [
+            "openrouter/free",
             "google/gemini-2.5-flash",
             "openai/gpt-4.1-mini",
             "deepseek/deepseek-chat",
         ]
     )
     fallback_chain: list[str] = Field(
-        default_factory=lambda: ["openai/gpt-4.1", "google/gemini-2.5-pro"]
+        default_factory=lambda: ["google/gemini-2.5-flash", "openai/gpt-4.1-mini"]
     )
     max_tokens_per_tick: int = Field(default=24000, ge=500)
     max_cost_usd_total: float = Field(default=10.0, gt=0)

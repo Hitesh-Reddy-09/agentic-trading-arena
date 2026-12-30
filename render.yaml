@@ -1,0 +1,24 @@
+services:
+  - type: web
+    name: agentic-trading-arena
+    runtime: docker
+    plan: free
+    dockerfilePath: ./Dockerfile
+    dockerCommand: sh -c "uvicorn trading_swarm.api.app:app --host 0.0.0.0 --port ${PORT:-8000}"
+    healthCheckPath: /health
+    autoDeploy: true
+    envVars:
+      - key: OPENROUTER_API_KEY
+        sync: false
+      - key: GROQ_API_KEY
+        sync: false
+      - key: GROQ_FALLBACK_ENABLED
+        value: "true"
+      - key: MARKET_DATA_MODE
+        value: synthetic
+      - key: NSE_MCP_URL
+        sync: false
+      - key: FEE_MODEL
+        value: REALISTIC_NSE
+      - key: SANDBOX_MODE
+        value: restricted_local
