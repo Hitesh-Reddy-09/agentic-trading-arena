@@ -27,9 +27,11 @@ class Settings(BaseSettings):
     groq_fallback_enabled: bool = True
     groq_fallback_models: str = "llama-3.3-70b-versatile,llama-3.1-8b-instant"
 
-    # NSE MCP Data Hub
+    # NSE MCP Data Hub (official NSE Streamable HTTP MCP endpoints)
     market_data_mode: str = "synthetic"  # synthetic | replay | mcp_stdio | mcp_sse | mcp_http
-    nse_mcp_url: str = ""
+    nse_mcp_url: str = "https://mcp.nseindia.in/cmmkt/mcp"
+    nse_cm_market_mcp_url: str = "https://mcp.nseindia.in/cmmkt/mcp"
+    nse_bhavcopy_mcp_url: str = "https://mcp.nseindia.in/bhavcopy/cm/mcp"
     nse_mcp_command: str = ""
     nse_mcp_args: str = ""
     nse_mcp_tool_allowlist: str = (

@@ -15,7 +15,12 @@ from trading_swarm.llm_gateway.openrouter import (
     OpenRouterGateway,
     OpenRouterHTTPBackend,
 )
-from trading_swarm.mcp_hub.hub import MarketDataHub, NseMcpLiveProvider, SyntheticMockProvider
+from trading_swarm.mcp_hub.hub import (
+    DualNseMcpProvider,
+    MarketDataHub,
+    NseMcpLiveProvider,
+    SyntheticMockProvider,
+)
 from trading_swarm.observability.metrics import EventBroadcaster, MetricsRegistry
 from trading_swarm.orchestrator.tournament import TournamentOrchestrator
 from trading_swarm.sandbox.python_runner import PythonAnalysisSandbox
@@ -49,7 +54,12 @@ class KillTeamRequest(BaseModel):
 
 def _build_default_orchestrator(req: CreateTournamentRequest) -> TournamentOrchestrator:
     settings = get_settings()
-    if settings.market_data_mode.startswith("mcp_"):
+    if settings.market_data_mode == "mcp_http":
+        provider = DualNseMcpProvider(
+            cm_market_url=settings.nse_cm_market_mcp_url,
+            bhavcopy_url=settings.nse_bhavcopy_mcp_url,
+        )
+    elif settings.market_data_mode.startswith("mcp_"):
         transport = settings.market_data_mode.replace("mcp_", "")
         provider = NseMcpLiveProvider(
             transport=transport,
@@ -141,6 +151,17 @@ async def prometheus_metrics() -> PlainTextResponse:
         metrics.render_prometheus(),
         media_type="text/plain; version=0.0.4",
     )
+
+
+@app.get("/mcp/tools")
+async def inspect_nse_mcp_tools() -> dict[str, Any]:
+    """List tools exposed by both official NSE MCP connectors (cm-market + nse-bhavcopy)."""
+    settings = get_settings()
+    provider = DualNseMcpProvider(
+        cm_market_url=settings.nse_cm_market_mcp_url,
+        bhavcopy_url=settings.nse_bhavcopy_mcp_url,
+    )
+    return await provider.list_all_tools()
 
 
 @app.get("/tournaments")
