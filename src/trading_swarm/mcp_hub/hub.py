@@ -101,55 +101,204 @@ class HistoricalReplayProvider(MarketDataProvider):
         return {s.upper(): snap.quotes[s.upper()] for s in symbols if s.upper() in snap.quotes}
 
 
-class NseMcpLiveProvider(MarketDataProvider):
-    """Adapter for the user-provided NSE MCP server (stdio / SSE / Streamable HTTP).
+NSE_BHAVCOPY_MCP_URL = "https://mcp.nseindia.in/bhavcopy/cm/mcp"
+NSE_CM_MARKET_MCP_URL = "https://mcp.nseindia.in/cmmkt/mcp"
 
-    Uses the official `mcp` Python SDK when installed. All tool calls pass through
-    the hub's read-only allowlist before reaching this adapter.
+
+def parse_nse_mcp_quote(symbol: str, payload: Any, now: datetime | None = None) -> MarketQuote:
+    """Parse NSE live or Bhavcopy CM quote payloads into an integer-paise MarketQuote."""
+    ts = now or datetime.now(timezone.utc)
+    if isinstance(payload, list) and payload:
+        payload = payload[0]
+    if not isinstance(payload, dict):
+        raise MarketDataError(f"Unexpected MCP quote schema for {symbol}: {payload!r}")
+
+    def _to_paise(keys: tuple[str, ...], *, already_paise: bool = False) -> int | None:
+        for k in keys:
+            val = payload.get(k)
+            if val is not None and val != "":
+                try:
+                    num = float(str(val).replace(",", ""))
+                    if num > 0:
+                        return int(round(num if already_paise else num * 100))
+                except ValueError:
+                    continue
+        return None
+
+    ltp_paise = _to_paise(("ltp_paise",), already_paise=True) or _to_paise(
+        ("lastPrice", "ltp", "LTP", "CLOSE", "close", "ClsPric", "LastPric", "PREVCLOSE")
+    )
+    if ltp_paise is None:
+        raise MarketDataError(f"No price field found in MCP quote for {symbol}: {payload!r}")
+
+    open_p = _to_paise(("open_paise",), already_paise=True) or _to_paise(
+        ("OPEN", "open", "OpnPric")
+    )
+    high_p = _to_paise(("high_paise",), already_paise=True) or _to_paise(
+        ("HIGH", "high", "HghPric")
+    )
+    low_p = _to_paise(("low_paise",), already_paise=True) or _to_paise(
+        ("LOW", "low", "LwPric")
+    )
+    close_p = _to_paise(("close_paise",), already_paise=True) or _to_paise(
+        ("PREVCLOSE", "prevClose", "PrvsClsgPric", "CLOSE", "close")
+    )
+
+    vol = 100_000
+    for vk in ("volume", "TOTTRDQTY", "TtlTradgVol", "totalTradedVolume"):
+        raw_v = payload.get(vk)
+        if raw_v is not None and raw_v != "":
+            try:
+                vol = max(0, int(float(str(raw_v).replace(",", ""))))
+                break
+            except ValueError:
+                continue
+
+    return MarketQuote(
+        symbol=symbol.upper(),
+        ltp_paise=ltp_paise,
+        open_paise=open_p,
+        high_paise=high_p,
+        low_paise=low_p,
+        close_paise=close_p,
+        volume=vol,
+        source_ts=ts,
+        captured_at=ts,
+        status=QuoteStatus.OK,
+    )
+
+
+def _parse_mcp_http_body(body: str) -> dict[str, Any]:
+    """Parse either plain JSON or SSE-framed `data: {...}` Streamable HTTP MCP responses."""
+    import json
+
+    stripped = body.strip()
+    if stripped.startswith("{"):
+        return json.loads(stripped)
+    for line in stripped.splitlines():
+        if line.startswith("data:"):
+            candidate = line[5:].strip()
+            if candidate and candidate.startswith("{"):
+                return json.loads(candidate)
+    raise MarketDataError(f"Unparseable MCP Streamable HTTP response: {stripped[:240]}")
+
+
+class NseMcpLiveProvider(MarketDataProvider):
+    """Adapter for the NSE Bhavcopy / live MCP server (Streamable HTTP, SSE, or stdio).
+
+    Default URL: https://mcp.nseindia.in/bhavcopy/cm/mcp (Streamable HTTP).
+    For `transport="http"`, sends standard MCP JSON-RPC 2.0 requests via `httpx`
+    so it works on lightweight serverless deployments (Vercel/Render) without requiring
+    the full `mcp` SDK package. All tool calls pass through the hub's read-only allowlist.
     """
 
     def __init__(
         self,
         *,
         transport: str = "http",
-        url: str = "",
+        url: str = NSE_BHAVCOPY_MCP_URL,
         command: str = "",
         args: list[str] | None = None,
+        quote_tool_name: str = "get_quote",
+        timeout_seconds: float = 20.0,
+        http_client: Any = None,
     ) -> None:
         self.transport = transport
-        self.url = url
+        self.url = url or NSE_BHAVCOPY_MCP_URL
         self.command = command
         self.args = args or []
+        self.quote_tool_name = quote_tool_name
+        self.timeout_seconds = timeout_seconds
+        self._http_client = http_client
+        self._session_id: str | None = None
+        self._req_id = 0
+
+    def _next_id(self) -> int:
+        self._req_id += 1
+        return self._req_id
+
+    async def _post_jsonrpc(self, method: str, params: dict[str, Any] | None = None) -> Any:
+        headers = {
+            "Content-Type": "application/json",
+            "Accept": "application/json, text/event-stream",
+        }
+        if self._session_id:
+            headers["Mcp-Session-Id"] = self._session_id
+
+        payload: dict[str, Any] = {
+            "jsonrpc": "2.0",
+            "id": self._next_id(),
+            "method": method,
+        }
+        if params is not None:
+            payload["params"] = params
+
+        if self._http_client is not None:
+            resp = await self._http_client.post(self.url, headers=headers, json=payload)
+        else:
+            try:
+                import httpx  # type: ignore[import-not-found]
+            except ImportError as exc:
+                raise MarketDataError("Install `httpx` to call NSE MCP Streamable HTTP") from exc
+            async with httpx.AsyncClient(timeout=self.timeout_seconds) as client:
+                resp = await client.post(self.url, headers=headers, json=payload)
+
+        if resp.status_code >= 400:
+            raise MarketDataError(
+                f"NSE MCP HTTP {resp.status_code}: {resp.text[:240]}"
+            )
+
+        sid = resp.headers.get("mcp-session-id") or resp.headers.get("Mcp-Session-Id")
+        if sid:
+            self._session_id = sid
+
+        data = _parse_mcp_http_body(resp.text)
+        if "error" in data:
+            raise MarketDataError(f"NSE MCP RPC error: {data['error']}")
+        return data.get("result", {})
+
+    async def ensure_initialized(self) -> None:
+        if self._session_id is not None or self.transport != "http":
+            return
+        await self._post_jsonrpc(
+            "initialize",
+            {
+                "protocolVersion": "2025-03-26",
+                "capabilities": {},
+                "clientInfo": {"name": "agentic-trading-arena", "version": "0.2.0"},
+            },
+        )
+
+    async def list_tools(self) -> list[dict[str, Any]]:
+        """Discover available tools exposed by the NSE MCP server."""
+        if self.transport == "http":
+            await self.ensure_initialized()
+            result = await self._post_jsonrpc("tools/list", {})
+            return list(result.get("tools") or [])
+        raise MarketDataError(f"list_tools over HTTP only implemented for transport='http' (got {self.transport})")
 
     async def fetch_quotes(self, symbols: list[str], tick_id: int) -> dict[str, MarketQuote]:
         results: dict[str, MarketQuote] = {}
         now = datetime.now(timezone.utc)
         for sym in symbols:
-            payload = await self.call_readonly_tool("get_quote", {"symbol": sym.upper()})
-            if isinstance(payload, dict) and "ltp_paise" in payload:
-                ltp_paise = int(payload["ltp_paise"])
-            elif isinstance(payload, dict) and "lastPrice" in payload:
-                ltp_paise = int(round(float(payload["lastPrice"]) * 100))
-            elif isinstance(payload, dict) and "ltp" in payload:
-                ltp_paise = int(round(float(payload["ltp"]) * 100))
-            else:
-                raise MarketDataError(f"Unexpected MCP quote schema for {sym}: {payload!r}")
-            results[sym.upper()] = MarketQuote(
-                symbol=sym.upper(),
-                ltp_paise=ltp_paise,
-                volume=int(payload.get("volume", 100_000)),
-                source_ts=now,
-                captured_at=now,
-                status=QuoteStatus.OK,
-            )
+            payload = await self.call_readonly_tool(self.quote_tool_name, {"symbol": sym.upper()})
+            results[sym.upper()] = parse_nse_mcp_quote(sym.upper(), payload, now=now)
         return results
 
     async def call_readonly_tool(self, tool_name: str, arguments: dict[str, Any]) -> Any:
+        if self.transport == "http":
+            await self.ensure_initialized()
+            result = await self._post_jsonrpc(
+                "tools/call",
+                {"name": tool_name, "arguments": arguments},
+            )
+            return _extract_mcp_dict_content(result)
+
         try:
             from mcp import ClientSession  # type: ignore[import-not-found]
         except ImportError as exc:
             raise MarketDataError(
-                "Install optional dependency `pip install .[prod]` to use NseMcpLiveProvider"
+                "Install optional dependency `pip install .[prod]` to use stdio/sse MCP transport"
             ) from exc
 
         if self.transport == "stdio":
@@ -163,7 +312,7 @@ class NseMcpLiveProvider(MarketDataProvider):
                     res = await session.call_tool(tool_name, arguments)
                     return _extract_mcp_content(res)
 
-        if self.transport in {"sse", "http"}:
+        if self.transport == "sse":
             from mcp.client.sse import sse_client  # type: ignore[import-not-found]
 
             async with sse_client(self.url) as (read, write):
@@ -173,6 +322,87 @@ class NseMcpLiveProvider(MarketDataProvider):
                     return _extract_mcp_content(res)
 
         raise MarketDataError(f"Unsupported MCP transport: {self.transport}")
+
+
+class DualNseMcpProvider(MarketDataProvider):
+    """Combines both official NSE Streamable HTTP MCP connectors:
+      - cm-market:    https://mcp.nseindia.in/cmmkt/mcp (live intraday capital market data)
+      - nse-bhavcopy: https://mcp.nseindia.in/bhavcopy/cm/mcp (EOD / historical Bhavcopy data)
+
+    Fetches quotes from `cm-market` first and falls back to `nse-bhavcopy` when
+    live quotes are unavailable (e.g. after market hours or holidays).
+    """
+
+    def __init__(
+        self,
+        *,
+        cm_market_url: str = NSE_CM_MARKET_MCP_URL,
+        bhavcopy_url: str = NSE_BHAVCOPY_MCP_URL,
+        timeout_seconds: float = 20.0,
+        cm_http_client: Any = None,
+        bhavcopy_http_client: Any = None,
+    ) -> None:
+        self.cm_market = NseMcpLiveProvider(
+            transport="http",
+            url=cm_market_url,
+            timeout_seconds=timeout_seconds,
+            http_client=cm_http_client,
+        )
+        self.bhavcopy = NseMcpLiveProvider(
+            transport="http",
+            url=bhavcopy_url,
+            timeout_seconds=timeout_seconds,
+            http_client=bhavcopy_http_client,
+        )
+
+    async def list_all_tools(self) -> dict[str, list[dict[str, Any]]]:
+        """Discover tools exposed by both NSE MCP connectors."""
+        cm_tools: list[dict[str, Any]] = []
+        bhav_tools: list[dict[str, Any]] = []
+        errors: dict[str, str] = {}
+        try:
+            cm_tools = await self.cm_market.list_tools()
+        except Exception as exc:
+            errors["cm-market"] = str(exc)
+        try:
+            bhav_tools = await self.bhavcopy.list_tools()
+        except Exception as exc:
+            errors["nse-bhavcopy"] = str(exc)
+        result: dict[str, Any] = {
+            "cm-market": cm_tools,
+            "nse-bhavcopy": bhav_tools,
+        }
+        if errors:
+            result["errors"] = errors
+        return result
+
+    async def fetch_quotes(self, symbols: list[str], tick_id: int) -> dict[str, MarketQuote]:
+        try:
+            return await self.cm_market.fetch_quotes(symbols, tick_id)
+        except Exception:
+            return await self.bhavcopy.fetch_quotes(symbols, tick_id)
+
+    async def call_readonly_tool(self, tool_name: str, arguments: dict[str, Any]) -> Any:
+        target = self.bhavcopy if "bhav" in tool_name.lower() else self.cm_market
+        return await target.call_readonly_tool(tool_name, arguments)
+
+
+def _extract_mcp_dict_content(result: dict[str, Any]) -> Any:
+    import json
+
+    if "structuredContent" in result and result["structuredContent"] is not None:
+        return result["structuredContent"]
+    content = result.get("content") or []
+    if not content:
+        return result
+    first = content[0]
+    text = first.get("text") if isinstance(first, dict) else getattr(first, "text", None)
+    if text:
+        try:
+            return json.loads(text)
+        except json.JSONDecodeError:
+            return {"raw_text": text}
+    return first
 
 
 def _extract_mcp_content(result: Any) -> Any:
